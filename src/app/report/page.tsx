@@ -489,7 +489,7 @@ export default function ReportPage() {
               <p style={{ margin: 0, fontWeight: 500 }}>No records match the selected filters.</p>
             </div>
           ) : (
-            <table className={mainStyles.dataTable}>
+            <table className={`${mainStyles.dataTable} ${styles.reportTable}`}>
               <thead>
                 <tr>
                   {COLS.map(col => (
