@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import Select from "react-select";
 import { Search, Plus, Filter, CheckSquare, X, RefreshCw, Share2, Settings, ChevronRight, Package, Users, Building, Cpu, UserCircle, Trash2, Pencil } from "lucide-react";
 import styles from "./indent.module.css";
@@ -28,6 +28,8 @@ export default function IndentMasterDetail() {
   const [pageLoading, setPageLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const masterSubmittingRef = useRef(false);
   
   // Data
   const [masterData, setMasterData] = useState<any[]>([]);
@@ -162,13 +164,22 @@ export default function IndentMasterDetail() {
   const selStyle = mkSelectStyles();
 
   const handleSave = async () => {
-    if (!form.personFillingName || !form.department || !form.itemName || !form.requireQty) {
+    if (submittingRef.current) return;
+    if (!form.personFillingName || !form.department || !form.itemName || !form.requireQty || Number(form.requireQty) <= 0) {
       showToast("warning", "Please fill all required (*) fields.");
       return;
     }
 
-    // ── OPTIMISTIC SUBMIT ──
+    submittingRef.current = true;
+    setSubmitting(true);
+
+    const clientRequestId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
     const payload = {
+      clientRequestId,
       personFillingName: form.personFillingName, department: form.department,
       machineName: form.machineName, machineId: form.machineId,
       itemName: form.itemName, requireQty: form.requireQty,
@@ -176,37 +187,46 @@ export default function IndentMasterDetail() {
       price: itemData.rate, stockInStore: itemData.stock
     };
 
-    // 1. Close drawer & reset form immediately — instant UX
-    setIsFormOpen(false);
-    setForm({ personFillingName: "", department: "", machineName: "", machineId: "", itemName: "", requireQty: "" });
     showToast("info", "Saving indent...");
 
-    // 2. Fire API in background
-    fetch("/api/indent", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }).then(res => res.json()).then(data => {
+    try {
+      const res = await fetch("/api/indent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
       if (data.success) {
         showToast("success", `✅ Indent ${data.rkdNumber} Saved!`);
-        // Optimistic UI: prepend the new row
-        if (data.rowData) setMasterData(prev => [data.rowData, ...prev]);
-        // Background sync to get server-confirmed data
+        setIsFormOpen(false);
+        setForm({ personFillingName: "", department: "", machineName: "", machineId: "", itemName: "", requireQty: "" });
+        if (data.rowData && !data.duplicatePrevented) {
+          setMasterData(prev =>
+            prev.some(r => r["Store RKD Number"] === data.rowData["Store RKD Number"])
+              ? prev
+              : [data.rowData, ...prev]
+          );
+        }
         setTimeout(() => fetch("/api/sheets"), 3000);
       } else {
         showToast("error", data.error || "Save failed. Please retry.");
       }
-    }).catch(() => {
+    } catch {
       showToast("error", "Network error. Please retry.");
-    });
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
   };
 
   const handleEditSave = async () => {
+    if (submittingRef.current) return;
     if (!form.personFillingName || !form.department || !form.itemName || !form.requireQty) {
       showToast("warning", "Please fill all required (*) fields.");
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     showToast("info", "Updating indent...");
 
@@ -249,6 +269,7 @@ export default function IndentMasterDetail() {
     } catch (e) {
       showToast("error", "Network error. Please retry.");
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -268,6 +289,7 @@ export default function IndentMasterDetail() {
   };
 
   const handleMasterSubmit = async () => {
+    if (masterSubmittingRef.current) return;
     let payload: any[] = [];
     const ts = new Date().toLocaleString("en-US");
     
@@ -288,6 +310,7 @@ export default function IndentMasterDetail() {
        payload = [[singleValue]];
     }
 
+    masterSubmittingRef.current = true;
     setMasterSubmitting(true);
     try {
        const res = await fetch("/api/indent", {
@@ -306,6 +329,7 @@ export default function IndentMasterDetail() {
     } catch(e: any) {
        showToast("error", "Network error.");
     } finally {
+       masterSubmittingRef.current = false;
        setMasterSubmitting(false);
     }
   };
@@ -383,7 +407,7 @@ export default function IndentMasterDetail() {
           </thead>
           <tbody>
             {filteredData.map((row: any) => (
-              <tr key={row._id}>
+              <tr key={row["Store RKD Number"] || row._id}>
                 <td>{row["Timestamp"]}</td>
                 <td>{row["Person Filling Name"]}</td>
                 <td>{row["Item Name"]}</td>
@@ -435,16 +459,16 @@ export default function IndentMasterDetail() {
 
       {/* ── Drawer Form ── */}
       {isFormOpen && (
-        <div className={styles.drawerOverlay} onClick={() => setIsFormOpen(false)}>
+        <div className={styles.drawerOverlay} onClick={() => !submitting && setIsFormOpen(false)}>
           <div className={styles.drawerContent} onClick={e => e.stopPropagation()}>
             <div className={styles.drawerHeader}>
               <div className={styles.drawerTitleBox}>
-                <button className={styles.drawerClose} onClick={() => setIsFormOpen(false)}><X size={20}/></button>
+                <button type="button" className={styles.drawerClose} disabled={submitting} onClick={() => !submitting && setIsFormOpen(false)}><X size={20}/></button>
                 <h3 className={styles.drawerTitle}>Data Form</h3>
               </div>
               <div className={styles.drawerActions}>
-                <button className={styles.btnCancel} onClick={() => setIsFormOpen(false)}>Cancel</button>
-                <button className={styles.btnSave} onClick={handleSave} disabled={submitting}>
+                <button type="button" className={styles.btnCancel} disabled={submitting} onClick={() => setIsFormOpen(false)}>Cancel</button>
+                <button type="button" className={styles.btnSave} onClick={handleSave} disabled={submitting}>
                   {submitting ? "Saving..." : "Save"}
                 </button>
               </div>
@@ -484,8 +508,8 @@ export default function IndentMasterDetail() {
                     onChange={e => setF("requireQty", e.target.value)} 
                     placeholder="0.00" 
                   />
-                  <button className={styles.qtyBtn} onClick={() => adjQty(-1)}>−</button>
-                  <button className={styles.qtyBtn} onClick={() => adjQty(1)}>+</button>
+                  <button type="button" className={styles.qtyBtn} onClick={() => adjQty(-1)}>−</button>
+                  <button type="button" className={styles.qtyBtn} onClick={() => adjQty(1)}>+</button>
                 </div>
               </div>
 
@@ -582,8 +606,8 @@ export default function IndentMasterDetail() {
                     onChange={e => setF("requireQty", e.target.value)} 
                     placeholder="0.00" 
                   />
-                  <button className={styles.qtyBtn} onClick={() => adjQty(-1)}>−</button>
-                  <button className={styles.qtyBtn} onClick={() => adjQty(1)}>+</button>
+                  <button type="button" className={styles.qtyBtn} onClick={() => adjQty(-1)}>−</button>
+                  <button type="button" className={styles.qtyBtn} onClick={() => adjQty(1)}>+</button>
                 </div>
               </div>
 

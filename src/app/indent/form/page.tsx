@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import Select from "react-select";
 import { CheckSquare, RefreshCw, Box, ClipboardList, Activity } from "lucide-react";
 import styles from "../indent.module.css";
@@ -27,6 +27,7 @@ const toOpts = (arr: string[]) => arr.map(a => ({ value: a, label: a }));
 export default function StandaloneIndentForm() {
   const [pageLoading, setPageLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   
   // Data
   const [options, setOptions] = useState<any>({
@@ -113,13 +114,22 @@ export default function StandaloneIndentForm() {
   const selStyle = mkSelectStyles();
 
   const handleSave = async () => {
-    if (!form.personFillingName || !form.department || !form.itemName || !form.requireQty) {
+    if (submittingRef.current) return;
+    if (!form.personFillingName || !form.department || !form.itemName || !form.requireQty || Number(form.requireQty) <= 0) {
       showToast("warning", "Please fill all required (*) fields.");
       return;
     }
 
-    // ── OPTIMISTIC SUBMIT: Reset form instantly, save in background ──
+    submittingRef.current = true;
+    setSubmitting(true);
+
+    const clientRequestId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
     const payload = {
+      clientRequestId,
       personFillingName: form.personFillingName, department: form.department,
       machineName: form.machineName, machineId: form.machineId,
       itemName: form.itemName, requireQty: form.requireQty,
@@ -127,24 +137,27 @@ export default function StandaloneIndentForm() {
       price: itemData.rate, stockInStore: itemData.stock
     };
 
-    // 1. Immediately reset form — user can start next entry right away
-    setForm({ ...form, machineName: "", machineId: "", itemName: "", requireQty: "" });
     showToast("info", "Submitting...");
 
-    // 2. Fire API in background — do NOT await
-    fetch("/api/indent", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }).then(res => res.json()).then(data => {
+    try {
+      const res = await fetch("/api/indent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
       if (data.success) {
         showToast("success", `✅ Indent ${data.rkdNumber} Saved!`);
+        setForm(prev => ({ ...prev, machineName: "", machineId: "", itemName: "", requireQty: "" }));
       } else {
         showToast("error", data.error || "Save failed. Please retry.");
       }
-    }).catch(() => {
+    } catch {
       showToast("error", "Network error. Please retry.");
-    });
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
   };
 
   const adjQty = (delta: number) => {
@@ -257,8 +270,8 @@ export default function StandaloneIndentForm() {
                 onChange={e => setF("requireQty", e.target.value)} 
                 placeholder="0" 
               />
-              <button className={styles.qtyBtn} style={{ width: '48px', fontSize: '1.4rem', background: '#f8fafc', color: '#333' }} onClick={() => adjQty(-1)}>−</button>
-              <button className={styles.qtyBtn} style={{ width: '48px', fontSize: '1.4rem', background: '#f8fafc', color: '#333', borderLeft: '1px solid #e2e8f0' }} onClick={() => adjQty(1)}>+</button>
+              <button type="button" className={styles.qtyBtn} style={{ width: '48px', fontSize: '1.4rem', background: '#f8fafc', color: '#333' }} onClick={() => adjQty(-1)}>−</button>
+              <button type="button" className={styles.qtyBtn} style={{ width: '48px', fontSize: '1.4rem', background: '#f8fafc', color: '#333', borderLeft: '1px solid #e2e8f0' }} onClick={() => adjQty(1)}>+</button>
             </div>
           </div>
 
@@ -297,6 +310,7 @@ export default function StandaloneIndentForm() {
 
           {/* New Animated Purple Submit Button at the Bottom */}
           <button 
+            type="button"
             onClick={handleSave} 
             disabled={submitting}
             style={{

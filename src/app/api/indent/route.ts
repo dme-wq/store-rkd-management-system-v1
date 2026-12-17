@@ -23,7 +23,53 @@ const getSheetsClient = () => {
 
 const STORE_SHEET_ID = process.env.GOOGLE_SHEET_ID!;
 const MISC_SHEET_ID = process.env.MISC_SHEET_ID!;
-const IMS_SHEET_ID = "1qb6LF7uWTss8PjpN2MJ3iCRynEolm-Ryvjwe-GxiA_M"; 
+const IMS_SHEET_ID = "1qb6LF7uWTss8PjpN2MJ3iCRynEolm-Ryvjwe-GxiA_M";
+
+interface IndentCreateResult {
+  success: boolean;
+  rkdNumber: string;
+  duplicatePrevented?: boolean;
+  rowData: Record<string, unknown>;
+}
+
+const INDENT_FP_TTL_MS = 30_000;
+const INDENT_REQ_TTL_MS = 5 * 60_000;
+const inFlightIndents = new Map<string, Promise<IndentCreateResult>>();
+const recentIndents = new Map<string, { payload: IndentCreateResult; expiresAt: number }>();
+
+const MONTHS_HI = [
+  "जनवरी", "फरवरी", "मार्च", "अप्रैल", "मई", "जून",
+  "जुलाई", "अगस्त", "सितंबर", "अक्टूबर", "नवंबर", "दिसंबर"
+];
+
+const formatIstTimestamp = (date: Date) => {
+  const istOffset = 5.5 * 60 * 60 * 1000;
+  const istDate = new Date(date.getTime() + istOffset);
+  const yearPrefix = istDate.getUTCFullYear();
+  const day = String(istDate.getUTCDate()).padStart(2, "0");
+  const month = MONTHS_HI[istDate.getUTCMonth()];
+  const hours = String(istDate.getUTCHours()).padStart(2, "0");
+  const mins = String(istDate.getUTCMinutes()).padStart(2, "0");
+  return {
+    yearPrefix,
+    timestamp: `${day}-${month}-${yearPrefix} ${hours}:${mins}`,
+  };
+};
+
+const normalizeField = (val: unknown) =>
+  String(val ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+
+const normalizeQty = (val: unknown) => {
+  const raw = String(val ?? "").trim();
+  const num = Number(raw);
+  return raw !== "" && Number.isFinite(num) ? String(num) : raw.toLowerCase();
+};
+
+const pruneExpiredIndents = (nowMs: number) => {
+  for (const [key, entry] of recentIndents.entries()) {
+    if (entry.expiresAt <= nowMs) recentIndents.delete(key);
+  }
+};
 
 export async function GET(req: Request) {
   const url = new URL(req.url);
@@ -285,82 +331,201 @@ export async function POST(req: Request) {
       return NextResponse.json({ success: true });
     }
 
-    // Generate IST Timestamp & Year Prefix
-    const now = new Date();
-    const istOffset = 5.5 * 60 * 60 * 1000;
-    const istDate = new Date(now.getTime() + istOffset);
-    const yearPrefix = istDate.getUTCFullYear();
-
-    // First, get the last serial number from StoreDataEntry by checking Column B
-    const day = String(istDate.getUTCDate()).padStart(2, '0');
-    const monthIndex = istDate.getUTCMonth();
-    const months = ["जनवरी", "फरवरी", "मार्च", "अप्रैल", "मई", "जून", "जुलाई", "अगस्त", "सितंबर", "अक्टूबर", "नवंबर", "दिसंबर"];
-    const month = months[monthIndex];
-    const hours = String(istDate.getUTCHours()).padStart(2, '0');
-    const mins = String(istDate.getUTCMinutes()).padStart(2, '0');
-    const timestamp = `${day}-${month}-${yearPrefix} ${hours}:${mins}`;
-
-    const { 
-      personFillingName, 
-      itemName, 
-      requireQty, 
-      units, 
-      department, 
-      machineName, 
-      machineId, 
-      vendorName, 
-      price, 
-      stockInStore 
+    const {
+      clientRequestId,
+      personFillingName,
+      itemName,
+      requireQty,
+      units,
+      department,
+      machineName,
+      machineId,
+      vendorName,
+      price,
+      stockInStore
     } = body;
 
-    // ── RACE-CONDITION-SAFE SERIAL GENERATION ──
-    // Step 1: Append a placeholder row — Google Sheets append is ATOMIC
-    // The response tells us the EXACT row number written, with no race condition possible
-    const appendRes = await sheets.spreadsheets.values.append({
-      spreadsheetId: STORE_SHEET_ID,
-      range: "StoreDataEntry!A:A",
-      valueInputOption: "USER_ENTERED",
-      insertDataOption: "INSERT_ROWS",
-      requestBody: {
-        values: [["PENDING", "PENDING", timestamp, personFillingName, itemName, requireQty, units, "", "Requirement Open", department, machineName, machineId, "", vendorName, price, stockInStore]]
-      }
-    });
-
-    // Step 2: Extract the actual row number from the append response
-    // e.g. "StoreDataEntry!A271:P271" → row 271
-    const updatedRange = (appendRes as any).data?.updates?.updatedRange || "";
-    const rowMatch = updatedRange.match(/(\d+):/);
-    const actualRowNumber = rowMatch ? parseInt(rowMatch[1], 10) : null;
-
-    // Step 3: Derive serial from actual row (row 2 = serial 1, row 3 = serial 2, etc.)
-    const newSerial = actualRowNumber ? actualRowNumber - 1 : Date.now(); // fallback to timestamp if row unknown
-    const storeRkdNumber = `RKD_S_${yearPrefix}_${newSerial}`;
-
-    // Step 4: Backfill the correct serial and RKD number into the exact row we wrote
-    if (actualRowNumber) {
-      await sheets.spreadsheets.values.update({
-        spreadsheetId: STORE_SHEET_ID,
-        range: `StoreDataEntry!A${actualRowNumber}:B${actualRowNumber}`,
-        valueInputOption: "USER_ENTERED",
-        requestBody: { values: [[newSerial, storeRkdNumber]] }
-      });
+    if (!personFillingName || !itemName || !requireQty || !department) {
+      return NextResponse.json(
+        { success: false, error: "Missing required indent fields." },
+        { status: 400 }
+      );
     }
 
-    const rowData = {
-      _id: Date.now(),
-      "Store RKD Number": storeRkdNumber,
-      "Timestamp": timestamp,
-      "Person Filling Name": personFillingName,
-      "Item Name": itemName,
-      "Require Qty": requireQty,
-      "Units": units,
-      "Status": "Requirement Open",
-      "Department": department,
-      "Machine Name": machineName,
-      "Machine ID": machineId
-    };
+    const nowMs = Date.now();
+    pruneExpiredIndents(nowMs);
 
-    return NextResponse.json({ success: true, rkdNumber: storeRkdNumber, rowData });
+    const reqKey = typeof clientRequestId === "string" && clientRequestId.trim()
+      ? `req:${clientRequestId.trim()}`
+      : null;
+    const fpKey = [
+      "fp",
+      normalizeField(personFillingName),
+      normalizeField(itemName),
+      normalizeQty(requireQty),
+      normalizeField(department),
+      normalizeField(machineName),
+      normalizeField(machineId),
+    ].join("|");
+
+    // ── 1. Same-instance in-flight & recent deduplication ──
+    const activePromise = (reqKey && inFlightIndents.get(reqKey)) || inFlightIndents.get(fpKey);
+    if (activePromise) {
+      const existingResult = await activePromise;
+      return NextResponse.json({ ...existingResult, duplicatePrevented: true });
+    }
+
+    const recentHit = (reqKey && recentIndents.get(reqKey)) || recentIndents.get(fpKey);
+    if (recentHit && recentHit.expiresAt > nowMs) {
+      return NextResponse.json({ ...recentHit.payload, duplicatePrevented: true });
+    }
+
+    const createIndentPromise = (async () => {
+      // Generate IST Timestamp & adjacent minute window for cross-instance dedupe
+      const now = new Date();
+      const { yearPrefix, timestamp } = formatIstTimestamp(now);
+      const prevTimestamp = formatIstTimestamp(new Date(now.getTime() - 60_000)).timestamp;
+      const nextTimestamp = formatIstTimestamp(new Date(now.getTime() + 60_000)).timestamp;
+      const validTimestamps = new Set([timestamp, prevTimestamp, nextTimestamp]);
+
+      // ── RACE-CONDITION-SAFE SERIAL GENERATION ──
+      // Step 1: Append a placeholder row — Google Sheets append is ATOMIC
+      // The response tells us the EXACT row number written, with no race condition possible
+      const appendRes = await sheets.spreadsheets.values.append({
+        spreadsheetId: STORE_SHEET_ID,
+        range: "StoreDataEntry!A:A",
+        valueInputOption: "USER_ENTERED",
+        insertDataOption: "INSERT_ROWS",
+        requestBody: {
+          values: [["PENDING", "PENDING", timestamp, personFillingName, itemName, requireQty, units, "", "Requirement Open", department, machineName, machineId, "", vendorName, price, stockInStore]]
+        }
+      });
+
+      // Step 2: Extract the actual row number from the append response
+      // e.g. "StoreDataEntry!A271:P271" → row 271
+      const updatedRange = appendRes.data?.updates?.updatedRange || "";
+      const rowMatch = updatedRange.match(/(\d+):/);
+      const actualRowNumber = rowMatch ? parseInt(rowMatch[1], 10) : null;
+
+      // Step 3: Cross-instance atomic duplicate check on rows strictly ABOVE actualRowNumber.
+      // Because Sheets append serializes rows, the 1st request sees no match above it,
+      // while any concurrent/recent duplicate sees the 1st request's row and cleans itself up.
+      if (actualRowNumber && actualRowNumber > 2) {
+        try {
+          const checkStartRow = Math.max(2, actualRowNumber - 15);
+          const checkRes = await sheets.spreadsheets.values.get({
+            spreadsheetId: STORE_SHEET_ID,
+            range: `StoreDataEntry!A${checkStartRow}:L${actualRowNumber - 1}`,
+          });
+          const precedingRows: unknown[][] = checkRes.data.values || [];
+          const dupIndex = precedingRows.findIndex((row: unknown[]) => {
+            const rowRkd = String(row[1] || "").trim();
+            if (!rowRkd) return false; // skip cleared/blank rows
+            if (normalizeField(row[8]) === "requirement cancelled") return false;
+            const rowTs = String(row[2] || "").trim();
+            if (!validTimestamps.has(rowTs)) return false;
+            return (
+              normalizeField(row[3]) === normalizeField(personFillingName) &&
+              normalizeField(row[4]) === normalizeField(itemName) &&
+              normalizeQty(row[5]) === normalizeQty(requireQty) &&
+              normalizeField(row[9]) === normalizeField(department) &&
+              normalizeField(row[10]) === normalizeField(machineName) &&
+              normalizeField(row[11]) === normalizeField(machineId)
+            );
+          });
+
+          if (dupIndex !== -1) {
+            const matchedRow = precedingRows[dupIndex];
+            const existingRowNum = checkStartRow + dupIndex;
+            const rawRkd = String(matchedRow[1] || "").trim();
+            const existingRkd =
+              rawRkd && rawRkd !== "PENDING"
+                ? rawRkd
+                : `RKD_S_${yearPrefix}_${existingRowNum - 1}`;
+
+            // Clear our duplicate row without shifting row numbers of any subsequent writes
+            await sheets.spreadsheets.values.clear({
+              spreadsheetId: STORE_SHEET_ID,
+              range: `StoreDataEntry!A${actualRowNumber}:P${actualRowNumber}`,
+            });
+
+            console.warn(
+              `[INDENT] Duplicate prevented at row ${actualRowNumber}; matched row ${existingRowNum} (${existingRkd}).`
+            );
+
+            return {
+              success: true,
+              rkdNumber: existingRkd,
+              duplicatePrevented: true,
+              rowData: {
+                _id: existingRowNum,
+                "Store RKD Number": existingRkd,
+                "Timestamp": String(matchedRow[2] || timestamp),
+                "Person Filling Name": personFillingName,
+                "Item Name": itemName,
+                "Require Qty": requireQty,
+                "Units": units,
+                "Status": "Requirement Open",
+                "Department": department,
+                "Machine Name": machineName,
+                "Machine ID": machineId,
+              },
+            };
+          }
+        } catch (dupErr: unknown) {
+          const message = dupErr instanceof Error ? dupErr.message : String(dupErr);
+          console.warn("[INDENT] Cross-instance duplicate check failed:", message);
+        }
+      }
+
+      // Step 4: Derive serial from actual row (row 2 = serial 1, row 3 = serial 2, etc.)
+      const newSerial = actualRowNumber ? actualRowNumber - 1 : Date.now(); // fallback to timestamp if row unknown
+      const storeRkdNumber = `RKD_S_${yearPrefix}_${newSerial}`;
+
+      // Step 5: Backfill the correct serial and RKD number into the exact row we wrote
+      if (actualRowNumber) {
+        await sheets.spreadsheets.values.update({
+          spreadsheetId: STORE_SHEET_ID,
+          range: `StoreDataEntry!A${actualRowNumber}:B${actualRowNumber}`,
+          valueInputOption: "USER_ENTERED",
+          requestBody: { values: [[newSerial, storeRkdNumber]] }
+        });
+      }
+
+      const rowData = {
+        _id: actualRowNumber || Date.now(),
+        "Store RKD Number": storeRkdNumber,
+        "Timestamp": timestamp,
+        "Person Filling Name": personFillingName,
+        "Item Name": itemName,
+        "Require Qty": requireQty,
+        "Units": units,
+        "Status": "Requirement Open",
+        "Department": department,
+        "Machine Name": machineName,
+        "Machine ID": machineId
+      };
+
+      return { success: true, rkdNumber: storeRkdNumber, rowData };
+    })();
+
+    inFlightIndents.set(fpKey, createIndentPromise);
+    if (reqKey) inFlightIndents.set(reqKey, createIndentPromise);
+
+    try {
+      const result = await createIndentPromise;
+      if (result?.success) {
+        const doneMs = Date.now();
+        recentIndents.set(fpKey, { payload: result, expiresAt: doneMs + INDENT_FP_TTL_MS });
+        if (reqKey) {
+          recentIndents.set(reqKey, { payload: result, expiresAt: doneMs + INDENT_REQ_TTL_MS });
+        }
+      }
+      return NextResponse.json(result);
+    } finally {
+      inFlightIndents.delete(fpKey);
+      if (reqKey) inFlightIndents.delete(reqKey);
+    }
   } catch (e: any) {
     return NextResponse.json({ success: false, error: e.message });
   }
